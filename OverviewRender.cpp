@@ -8,15 +8,20 @@
 namespace OverviewRender {
 
 void flushPass(PHLMONITOR monitor) {
-    if (!monitor || g_pHyprRenderer->m_renderPass.empty())
+    if (!monitor || !g_pHyprRenderer)
         return;
 
-    g_pHyprRenderer->m_renderPass.render(CRegion{CBox{{}, monitor->m_transformedSize}});
-    g_pHyprRenderer->m_renderPass.clear();
+    auto& ctx  = g_pHyprRenderer->context();
+    auto& pass = Render::IHyprRenderer::currentPass(ctx);
+    if (pass.empty())
+        return;
+
+    pass.render(ctx, CRegion{CBox{{}, monitor->m_transformedSize}});
+    pass.clear();
 }
 
 void queueBlur(const CBox& box, int rounding, float roundingPower, float alpha, bool usePrecomputedBlur) {
-    if (alpha <= 0.F)
+    if (alpha <= 0.F || !g_pHyprRenderer)
         return;
 
     if (box.empty())
@@ -30,7 +35,7 @@ void queueBlur(const CBox& box, int rounding, float roundingPower, float alpha, 
     data.blur          = true;
     data.blurA         = alpha;
     data.xray          = usePrecomputedBlur;
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
+    Render::IHyprRenderer::currentPass(g_pHyprRenderer->context()).add(makeUnique<CRectPassElement>(data));
 }
 
 void renderBlur(PHLMONITOR monitor, const CBox& box, int rounding, float roundingPower, float alpha, bool usePrecomputedBlur) {

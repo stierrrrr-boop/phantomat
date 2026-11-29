@@ -3,6 +3,7 @@
 #include "globals.hpp"
 #include <hyprland/src/desktop/DesktopTypes.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
+#include <hyprland/src/input/Keys.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -102,10 +103,10 @@ namespace SpatialOverview::Navigator {
     // Key repeat for keys the navigator consumes (Wayland leaves repeat to
     // clients, and the navigator is acting as the client here).
     struct SRepeatKey {
-        uint32_t    keycode = 0;
-        uint32_t    keysym  = 0;
-        uint32_t    mods    = 0;
-        std::string text;
+        uint32_t            keycode = 0;
+        uint32_t            keysym  = 0;
+        Input::ModifierMask mods    = Input::HL_MODIFIER_NONE;
+        std::string         text;
     };
     void             startRepeat(const SRepeatKey& key, int delayMs, int rateHz, std::function<void(const SRepeatKey&)> handler);
     void             stopRepeat(uint32_t keycode = 0);

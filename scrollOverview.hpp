@@ -67,8 +67,8 @@ class CScrollOverview : public IOverview {
     void         refreshCanvasSettings();
     bool         flightDeckAction(const std::string& action);
     bool         canvasPlaceAction(const std::string& action);
-    bool   tunerKeyAction(uint32_t keysym, uint32_t mods, const std::string& text);
-    bool         navigatorKeyAction(uint32_t keysym, uint32_t mods, const std::string& text, bool repeat);
+    bool         tunerKeyAction(uint32_t keysym, Input::ModifierMask mods, const std::string& text);
+    bool         navigatorKeyAction(uint32_t keysym, Input::ModifierMask mods, const std::string& text, bool repeat);
     bool         openNavigator(const std::string& query = {});
     void         landOnWindow(PHLWINDOW window);
     void         summonWindow(PHLWINDOW window);
@@ -153,14 +153,14 @@ class CScrollOverview : public IOverview {
     void   renderCanvasGrid(PHLMONITOR monitor, size_t activeIdx, float workspacePitch, float renderScale);
     void   renderCanvasMinimap(PHLMONITOR monitor);
     void   renderExperimentChrome(PHLMONITOR monitor);
-    bool   handleExperimentKey(uint32_t keysym, uint32_t mods);
+    bool   handleExperimentKey(uint32_t keysym, Input::ModifierMask mods);
     bool   handleExperimentClick(uint32_t button, uint32_t state, const Vector2D& rawLocal);
     void   updateExperimentDrag();
     bool   jumpCanvasMinimap(const Vector2D& rawLocal);
     CBox   currentCanvasViewportWorld() const;
     void   commitLanding();
     void   revertNavigation();
-    bool   handleNavigatorKey(const IKeyboard::SKeyEvent& event, uint32_t keysym, uint32_t mods);
+    bool   handleNavigatorKey(const IKeyboard::SKeyEvent& event, uint32_t keysym, Input::ModifierMask mods);
     void   followNavigatorSelection();
     bool   navigatorOwnsPointer() const;
     bool   showsNavigatorHud() const;

@@ -57,6 +57,7 @@ class CScrollOverview : public IOverview {
     bool         placeWindowOnCanvasCell(int x, int y);
     bool         setCanvasViewport(int x, int y);
     bool         arrangeCanvasWindows();
+    bool         scatterCanvasWindows();
     const std::string& canvasPlacementError() const;
     float        overviewProgress() const;
     float        distortionProgress() const;
@@ -237,6 +238,7 @@ class CScrollOverview : public IOverview {
     void      updateScrollingPan();
     void      beginScrollingPan(PHLWORKSPACE workspace);
     void      endScrollingPan();
+    void      endTouchPan();
     void      updateViewportWorkspaceFromCanvasCenter();
     bool      commitCanvasViewport(size_t workspaceIdx);
     void      focusMostVisibleScrollingWindow(const PHLWORKSPACE& workspace);
@@ -437,6 +439,17 @@ class CScrollOverview : public IOverview {
     CHyprSignalListener             mouseButtonHook;
     CHyprSignalListener             touchMoveHook;
     CHyprSignalListener             touchDownHook;
+    CHyprSignalListener             touchUpHook;
+    CHyprSignalListener             touchCancelHook;
+    // Touchscreen pan of the empty canvas: the finger doing it, where it last
+    // was, and any extra fingers being ignored until they lift.
+    int32_t                         touchPanId = -1;
+    Vector2D                        touchPanLastLocal = Vector2D{};
+    // Set while that finger sits on a window in the zoomed-out view and has
+    // not moved yet: lifting it there lands on the window.
+    PHLWINDOWREF                    touchTapWindow;
+    Vector2D                        touchTapStartLocal = Vector2D{};
+    std::unordered_set<int32_t>     touchSwallowed;
     CHyprSignalListener             mouseAxisHook;
     CHyprSignalListener             pinchBeginHook;
     CHyprSignalListener             pinchUpdateHook;

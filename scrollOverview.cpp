@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -430,11 +431,25 @@ static bool isTopLayerFocused(PHLMONITOR monitor) {
 static constexpr const char* OVERVIEW_INSERT_FADE_BEZIER = "spatialoverviewWorkspaceInsertFade";
 static constexpr const char* OVERVIEW_REMOVE_FADE_BEZIER = "spatialoverviewWorkspaceRemoveFade";
 
-static bool isPointerOnTopLayer(PHLMONITOR monitor) {
+// A finger tap on a window in the zoomed-out view lands on it and then makes
+// it fullscreen, as SUPER + F would. Done from an idle callback: going
+// fullscreen makes the canvas step aside, which must not happen inside the
+// touch listener that asked for it.
+static PHLWINDOWREF g_touchFullscreenWindow;
+static void requestTouchFullscreen(const PHLWINDOW& window) {
+    g_touchFullscreenWindow = window;
+    wl_event_loop_add_idle(g_pCompositor->m_wlEventLoop, [](void*) {
+        const auto WINDOW = g_touchFullscreenWindow.lock();
+        g_touchFullscreenWindow.reset();
+        if (validMapped(WINDOW))
+            Fullscreen::controller()->setFullscreenMode(WINDOW, Fullscreen::FSMODE_FULLSCREEN, Fullscreen::FSMODE_FULLSCREEN);
+    }, nullptr);
+}
+
+static bool isPointOnTopLayer(PHLMONITOR monitor, const Vector2D& MOUSECOORDS) {
     if (!monitor)
         return false;
 
-    const auto MOUSECOORDS = g_pInputManager->getMouseCoordsInternal();
     Vector2D   surfaceCoords;
     PHLLS      layerSurface;
 
@@ -456,6 +471,10 @@ static bool isPointerOnTopLayer(PHLMONITOR monitor) {
     layerSurface.reset();
     return Desktop::viewState()->hitTest().layerSurfaceAt(MOUSECOORDS, &monitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_TOP], &surfaceCoords, &layerSurface) &&
         !isAnimatedChrome(layerSurface);
+}
+
+static bool isPointerOnTopLayer(PHLMONITOR monitor) {
+    return isPointOnTopLayer(monitor, g_pInputManager->getMouseCoordsInternal());
 }
 
 static PHLWINDOW getOverviewWindowToShow(const PHLWINDOW& window) {
@@ -677,11 +696,19 @@ static float overviewPointDistanceSqToBox(const Vector2D& point, const CBox& box
     return dx * dx + dy * dy;
 }
 
+static Vector2D getOverviewPointLocal(PHLMONITOR monitor, const Vector2D& global);
+
 static Vector2D getOverviewMousePosLocal(PHLMONITOR monitor) {
+    return getOverviewPointLocal(monitor, g_pInputManager->getMouseCoordsInternal());
+}
+
+// A point in layout coordinates as the overview sees it: monitor pixels, with
+// the lens undone so it lines up with the windows drawn beneath it.
+static Vector2D getOverviewPointLocal(PHLMONITOR monitor, const Vector2D& global) {
     if (!monitor)
         return {};
 
-    auto point = (g_pInputManager->getMouseCoordsInternal() - monitor->m_position) * monitor->m_scale;
+    auto point = (global - monitor->m_position) * monitor->m_scale;
     const auto OVERVIEW = scrollOverviewForMonitor(monitor);
     const auto SPATIAL  = OVERVIEW ? dc<CScrollOverview*>(OVERVIEW.get()) : nullptr;
     const float PROGRESS = SPATIAL ? SPATIAL->distortionProgress() : 0.F;
@@ -1714,9 +1741,36 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
         //  highlightHoverDebug();
     };
 
-    auto onTouchMove = [this](ITouch::SMotionEvent, Event::SCallbackInfo& info) {
+    auto onTouchMove = [this](ITouch::SMotionEvent e, Event::SCallbackInfo& info) {
         if (sessionLocked())
             return;
+
+        // A finger dragging the empty canvas moves the camera 1:1 under it.
+        if (touchPanId >= 0 || touchSwallowed.contains(e.touchID)) {
+            info.cancelled = true;
+            const auto MONITOR = pMonitor.lock();
+            if (e.touchID != touchPanId || !MONITOR || closing || !isCanvasDesktop())
+                return;
+
+            const auto LOCAL      = getOverviewPointLocal(MONITOR, MONITOR->m_position + e.pos * MONITOR->m_size);
+            if (touchTapWindow) {
+                const float THRESHOLD = std::max(10.F, sc<float>(ScrollOverview::Config::getDragThreshold())) * std::max(MONITOR->m_scale, 1.F);
+                if (touchTapStartLocal.distanceSq(LOCAL) <= THRESHOLD * THRESHOLD)
+                    return;
+                // Moved too far to be a tap: pan from here, without a jump.
+                touchTapWindow.reset();
+                touchPanLastLocal = LOCAL;
+            }
+            const auto SAFEFACTOR = std::max(scale->value(), 0.01F) * std::max(MONITOR->m_scale, 0.01F);
+            viewOffset->setValueAndWarp(viewOffset->value() - (LOCAL - touchPanLastLocal) * (1.F / SAFEFACTOR));
+            touchPanLastLocal = LOCAL;
+            markCanvasCameraActive(MONITOR);
+            markBlurDirty();
+            damage();
+            requestInputFrame();
+            return;
+        }
+
         if (closing || scrollOverviewAt(g_pInputManager->getMouseCoordsInternal()).get() != this)
             return;
 
@@ -2098,6 +2152,93 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
         closeAll();
     };
 
+    // Touchscreen: a finger that lands on empty canvas (no window, bar or
+    // minimap under it) pans the camera until it lifts. Anything else keeps
+    // the behaviour touches had before.
+    auto onTouchDown = [this, onCursorSelect](ITouch::SDownEvent e, Event::SCallbackInfo& info) {
+        if (sessionLocked() || closing)
+            return;
+
+        const auto MONITOR = pMonitor.lock();
+        if (MONITOR && isCanvasDesktop()) {
+            // Hyprland maps a touch to the screen its device is bound to, else the focused one.
+            PHLMONITOR touchMonitor;
+            if (e.device && !e.device->m_boundOutput.empty()) {
+                for (const auto& monitor : State::monitorState()->monitors()) {
+                    if (monitor && monitor->m_name == e.device->m_boundOutput)
+                        touchMonitor = monitor;
+                }
+            }
+            if (!touchMonitor)
+                touchMonitor = Desktop::focusState()->monitor();
+
+            if (touchMonitor == MONITOR) {
+                // More fingers while one is panning do nothing.
+                if (touchPanId >= 0) {
+                    touchSwallowed.insert(e.touchID);
+                    info.cancelled = true;
+                    return;
+                }
+
+                const auto GLOBAL   = MONITOR->m_position + e.pos * MONITOR->m_size;
+                const auto RAWLOCAL = e.pos * MONITOR->m_size * MONITOR->m_scale;
+                bool       onChrome = isPointOnTopLayer(MONITOR, GLOBAL);
+                if (!onChrome && ScrollOverview::Config::getCanvasMinimapEnabled() && overviewProgress() > 0.001F) {
+                    const float MSCALE = std::max(MONITOR->m_scale, 0.01F);
+                    const float WIDTH  = ScrollOverview::Config::getCanvasMinimapWidth() * MSCALE;
+                    const float HEIGHT = ScrollOverview::Config::getCanvasMinimapHeight() * MSCALE;
+                    const float MARGIN = ScrollOverview::Config::getCanvasMinimapMargin() * MSCALE;
+                    const auto  FULL   = MONITOR->m_size * MSCALE;
+                    const auto  BUTTON = canvasArrangeButtonBox();
+                    onChrome = CBox{FULL.x - MARGIN - WIDTH, FULL.y - MARGIN - HEIGHT, WIDTH, HEIGHT}.containsPoint(RAWLOCAL) ||
+                        (!BUTTON.empty() && BUTTON.containsPoint(RAWLOCAL));
+                }
+
+                const bool BUSY = dragPendingPrimary || resizePointerDown || scrollingPanPointerDown || dragActiveWindow || resizeActiveWindow;
+                if (!onChrome && !BUSY) {
+                    const auto LOCAL  = getOverviewPointLocal(MONITOR, GLOBAL);
+                    const auto WINDOW = windowAtOverviewPoint(LOCAL);
+                    // Zoomed out, a finger on a window is a tap until it moves:
+                    // lifting it goes to that window as a click does, dragging pans.
+                    if (!WINDOW || navigatorOwnsPointer()) {
+                        touchPanId         = e.touchID;
+                        touchPanLastLocal  = LOCAL;
+                        touchTapStartLocal = LOCAL;
+                        touchTapWindow     = WINDOW;
+                        markCanvasCameraActive(MONITOR);
+                        info.cancelled = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        onCursorSelect(e, info);
+    };
+
+    auto onTouchUp = [this](ITouch::SUpEvent e, Event::SCallbackInfo& info) {
+        if (e.touchID == touchPanId) {
+            const auto TAPPED = touchTapWindow.lock();
+            endTouchPan();
+            info.cancelled = true;
+            if (TAPPED && validMapped(TAPPED) && !closing && !sessionLocked() && navigatorOwnsPointer()) {
+                // The camera goes to the window first, so leaving fullscreen
+                // later shows the canvas right where that window sits.
+                landOnWindow(TAPPED);
+                requestTouchFullscreen(TAPPED);
+            }
+        } else if (touchSwallowed.erase(e.touchID) > 0)
+            info.cancelled = true;
+    };
+
+    auto onTouchCancel = [this](ITouch::SCancelEvent e, Event::SCallbackInfo& info) {
+        if (e.touchID == touchPanId) {
+            endTouchPan();
+            info.cancelled = true;
+        } else if (touchSwallowed.erase(e.touchID) > 0)
+            info.cancelled = true;
+    };
+
     auto onMouseAxis = [this](IPointer::SAxisEvent e, Event::SCallbackInfo& info) {
         if (info.cancelled || closing || sessionLocked() || scrollOverviewAt(g_pInputManager->getMouseCoordsInternal()).get() != this)
             return;
@@ -2411,7 +2552,9 @@ CScrollOverview::CScrollOverview(PHLWORKSPACE startedOn_, bool swipe_, PHLMONITO
     pinchEndHook = Event::bus()->m_events.gesture.pinch.end.listen(onPinchEnd);
 
     mouseButtonHook = Event::bus()->m_events.input.mouse.button.listen(onMouseButton);
-    touchDownHook   = Event::bus()->m_events.input.touch.down.listen(onCursorSelect);
+    touchDownHook   = Event::bus()->m_events.input.touch.down.listen(onTouchDown);
+    touchUpHook     = Event::bus()->m_events.input.touch.up.listen(onTouchUp);
+    touchCancelHook = Event::bus()->m_events.input.touch.cancel.listen(onTouchCancel);
 
     windowOpenHook      = Event::bus()->m_events.window.open.listen(onWindowOpen);
     windowCloseHook     = Event::bus()->m_events.window.close.listen(onWindowClose);
@@ -4970,6 +5113,98 @@ bool CScrollOverview::arrangeCanvasWindows() {
     return true;
 }
 
+// Loose, slightly random layout of every window from every workspace: each
+// window gets its own cell of a grid sized to the largest window, then drifts
+// randomly inside that cell, so nothing overlaps but nothing lines up either.
+bool CScrollOverview::scatterCanvasWindows() {
+    checkpointCanvas();
+    canvasPlacementFailure.clear();
+    const auto MONITOR = pMonitor.lock();
+    if (!isCanvasDesktop() || !MONITOR || closing) {
+        canvasPlacementFailure = "continuous canvas mode is not active";
+        return false;
+    }
+
+    struct SScatterItem {
+        SP<Layout::ITarget> target;
+        Vector2D            size;
+    };
+
+    std::vector<SScatterItem>       items;
+    std::unordered_set<const void*> visited;
+    const std::vector<PHLWINDOW>    windows{Desktop::windowState()->windows().begin(), Desktop::windowState()->windows().end()};
+    for (const auto& windowRef : windows) {
+        auto WINDOW = getOverviewWindowToShow(windowRef);
+        if (!shouldShowOverviewWindow(WINDOW) || windowIsPinned(WINDOW) || isScreensaverWindow(WINDOW) || !visited.emplace(WINDOW.get()).second)
+            continue;
+        if (workspaceIsSpecial(WINDOW->m_workspace))
+            continue;
+
+        manageCanvasWindow(WINDOW, false);
+        const auto TARGET = WINDOW->layoutTarget();
+        if (!TARGET)
+            continue;
+
+        auto BOX = WINDOW->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+        if (BOX.width <= 1.F || BOX.height <= 1.F)
+            BOX = CBox{BOX.pos(), TARGET->lastFloatingSize()};
+        if (BOX.width <= 1.F || BOX.height <= 1.F)
+            continue;
+        items.emplace_back(SScatterItem{.target = TARGET, .size = BOX.size()});
+    }
+
+    if (items.empty()) {
+        canvasPlacementFailure = "there are no canvas windows to scatter";
+        return false;
+    }
+
+    static std::mt19937 rng{std::random_device{}()};
+    std::shuffle(items.begin(), items.end(), rng);
+
+    Vector2D largest;
+    for (const auto& item : items)
+        largest = Vector2D{std::max(largest.x, item.size.x), std::max(largest.y, item.size.y)};
+
+    const float  GAP     = sc<float>(ScrollOverview::Config::getCanvasPlacementGap());
+    const size_t COUNT   = items.size();
+    // A little wider than tall, like the screen it is viewed on.
+    const size_t COLUMNS = std::max<size_t>(1, sc<size_t>(std::ceil(std::sqrt(sc<double>(COUNT) * 1.3))));
+    const size_t ROWS    = (COUNT + COLUMNS - 1) / COLUMNS;
+    // Cells leave room for the drift: about a third of a window of slack.
+    const Vector2D CELL{largest.x * 1.32 + GAP, largest.y * 1.38 + GAP};
+
+    const auto CAMERA_CENTER = MONITOR->m_position + viewOffset->value() + MONITOR->m_size * 0.5F;
+    const auto ORIGIN        = CAMERA_CENTER - Vector2D{CELL.x * COLUMNS, CELL.y * ROWS} * 0.5;
+
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    for (size_t i = 0; i < COUNT; ++i) {
+        auto&      item  = items[i];
+        const auto COL   = i % COLUMNS;
+        const auto ROW   = i / COLUMNS;
+        // The last row is centred rather than hanging off the left.
+        const auto INROW = ROW + 1 == ROWS ? COUNT - ROW * COLUMNS : COLUMNS;
+        const double ROWSHIFT = (COLUMNS - INROW) * CELL.x * 0.5;
+        const Vector2D SLACK{std::max(0.0, CELL.x - GAP - item.size.x), std::max(0.0, CELL.y - GAP - item.size.y)};
+        const Vector2D POS = ORIGIN + Vector2D{COL * CELL.x + ROWSHIFT, ROW * CELL.y} + Vector2D{GAP * 0.5, GAP * 0.5} +
+            Vector2D{SLACK.x * unit(rng), SLACK.y * unit(rng)};
+        const CBox BOX{Vector2D{std::round(POS.x), std::round(POS.y)}, item.size};
+        item.target->rememberFloatingSize(BOX.size());
+        item.target->setPositionGlobal(BOX);
+        item.target->warpPositionSize();
+        item.target->damageEntire();
+    }
+
+    redrawAll();
+    markBlurDirty();
+    for (const auto& overview : scrollOverviews()) {
+        if (overview)
+            overview->damage();
+    }
+    ensureCanvasKeyboardFocus();
+    noteCanvasLayoutChanged();
+    return true;
+}
+
 void CScrollOverview::seedCanvasWindows() {
     if (!isCanvasDesktop())
         return;
@@ -5735,6 +5970,20 @@ void CScrollOverview::endScrollingPan() {
     if (WORKSPACE)
         focusMostVisibleScrollingWindow(WORKSPACE);
     scrollingPanInitialWindow.reset();
+}
+
+// The finger lifted (or the canvas is going away): settle like a mouse pan.
+// Fingers that were ignored meanwhile stay ignored until they lift too.
+void CScrollOverview::endTouchPan() {
+    if (touchPanId < 0)
+        return;
+
+    const bool TAP    = !touchTapWindow.expired();
+    touchPanId        = -1;
+    touchPanLastLocal = Vector2D{};
+    touchTapWindow.reset();
+    if (!TAP && isCanvasDesktop() && pMonitor.lock())
+        updateViewportWorkspaceFromCanvasCenter();
 }
 
 void CScrollOverview::updateViewportWorkspaceFromCanvasCenter() {
@@ -9260,6 +9509,7 @@ void CScrollOverview::setClosing(bool closing_) {
         inputFramePending = false;
         if (scrollingPanPointerDown)
             endScrollingPan();
+        endTouchPan();
         releaseTopLayerPointerButtons(Time::millis(Time::steadyNow()));
         clearDragPending();
         canvasArrangeButtonPressed = false;
@@ -9285,6 +9535,10 @@ void CScrollOverview::releaseInputListeners() {
     pinchEndHook.reset();
     mouseButtonHook.reset();
     touchDownHook.reset();
+    touchUpHook.reset();
+    touchCancelHook.reset();
+    endTouchPan();
+    touchSwallowed.clear();
     keyboardKeyHook.reset();
 }
 

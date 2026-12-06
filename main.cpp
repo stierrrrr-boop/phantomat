@@ -650,6 +650,12 @@ static SDispatchResult onCanvasDispatcher(std::string arg) {
         return {};
     }
 
+    if (action == "scatter") {
+        if (!CANVAS->scatterCanvasWindows())
+            return {.success = false, .error = CANVAS->canvasPlacementError().empty() ? "canvas scatter failed" : CANVAS->canvasPlacementError()};
+        return {};
+    }
+
     if (action == "arrange") {
         if (!CANVAS->arrangeCanvasWindows())
             return {.success = false, .error = CANVAS->canvasPlacementError().empty() ? "canvas arrangement failed" : CANVAS->canvasPlacementError()};
@@ -660,7 +666,7 @@ static SDispatchResult onCanvasDispatcher(std::string arg) {
     int                row    = 0;
     stream >> column >> row;
     if ((action != "place" && action != "viewport") || stream.fail())
-        return {.success = false, .error = "expected: place <column> <row> | viewport <x> <y> | refresh | arrange"};
+        return {.success = false, .error = "expected: place <column> <row> | viewport <x> <y> | refresh | arrange | scatter"};
 
     const bool SUCCESS = action == "place" ? CANVAS->placeWindowOnCanvasCell(column, row) : CANVAS->setCanvasViewport(column, row);
     if (!SUCCESS)

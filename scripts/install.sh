@@ -63,8 +63,18 @@ fi
 
 # ---- build and install ----------------------------------------------------------
 
+# make can't see that Hyprland's headers changed, so after an update it would
+# only relink objects compiled for the old version, and Hyprland would refuse
+# (or crash on) the result. Start clean whenever the version differs.
+built_for="$project_dir/.build/hyprland-version"
+if [[ ! -f $built_for || $(<"$built_for") != "$headers" ]]; then
+  make -C "$project_dir" clean
+fi
+
 say "Building Phantomat for Hyprland $headers"
 make -C "$project_dir" -j"$(nproc)" all
+mkdir -p "$project_dir/.build"
+printf '%s\n' "$headers" >"$built_for"
 mkdir -p "$data_dir"
 install -m 0755 "$project_dir/spatialoverview.so" "$plugin.next"
 mv -f "$plugin.next" "$plugin"
